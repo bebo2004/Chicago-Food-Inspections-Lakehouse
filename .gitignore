@@ -1,5 +1,7 @@
 data/
 *.csv
-*.zip
 *.parquet
+*.zip
 __pycache__/
+spark-warehouse/
+metastore_db/

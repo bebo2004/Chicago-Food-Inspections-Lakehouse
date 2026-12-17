@@ -1,11 +1,13 @@
 """Chicago Food Inspections - Spark Lakehouse Pipeline
 
 Course assignment implementation for Spark 3.5.7 + Delta Lake 3.2.1.
+Student: Abdelrahman Adel Ahmed | Student ID: 202301698
 Input: hdfs://namenode:9000/chicago/raw/food_inspections.csv
 Output: HDFS paths below /chicago/lakehouse
 
-Run with spark-submit --packages io.delta:delta-spark_2.12:3.2.1
-and the Delta extension/catalog configurations shown in the accompanying instructions.
+Run from the Spark container with --master spark://spark-master:7077,
+--packages io.delta:delta-spark_2.12:3.2.1 and the Delta extension/catalog
+configurations shown in the accompanying instructions.
 """
 
 from datetime import timedelta
@@ -93,7 +95,12 @@ def show_size(label, path):
 
 
 def write_delta(df, path, partition_cols=None):
-    writer = df.write.format("delta").mode("overwrite")
+    """Overwrite a Delta output including its schema, for repeatable reruns."""
+    writer = (
+        df.write.format("delta")
+        .mode("overwrite")
+        .option("overwriteSchema", "true")
+    )
     if partition_cols:
         writer = writer.partitionBy(*partition_cols)
     writer.save(path)
@@ -151,7 +158,9 @@ schema = StructType([
 
 log("PART 1: READ CSV WITH AN EXPLICIT SCHEMA")
 raw = spark.read.csv(RAW_CSV, header=True, schema=schema, mode="PERMISSIVE")
-raw_count, _ = elapsed("CSV row count", lambda: raw.count())
+raw_count, raw_count_seconds = elapsed("CSV row count scan", lambda: raw.count())
+print("CSV row count value:", raw_count)
+print("CSV count scan time: {:.3f} seconds".format(raw_count_seconds))
 print("CSV columns:", len(raw.columns))
 raw.printSchema()
 
@@ -374,10 +383,18 @@ print("Rows after APPEND:", safe_delta_count(DELTA_DEMO_PATH))
 demo_current = spark.read.format("delta").load(DELTA_DEMO_PATH)
 max_id = demo_current.agg(spark_max("inspection_id")).first()[0] or 0
 updated_row = demo_current.limit(1).withColumn("risk", lit("DEMO_MERGED"))
-insert_row = spark.createDataFrame(
-    [(int(max_id) + 1_000_000, None, "DEMO INSERT", "DEMO FACILITY", "DEMO RISK")],
-    schema=demo_current.schema,
-)
+
+# Build the synthetic MERGE row against the actual current schema. This is
+# robust if an earlier interrupted run left an evolved demo schema in HDFS.
+insert_values = {field.name: None for field in demo_current.schema.fields}
+insert_values.update({
+    "inspection_id": int(max_id) + 1_000_000,
+    "inspection_date": None,
+    "result": "DEMO INSERT",
+    "facility_type": "DEMO FACILITY",
+    "risk": "DEMO RISK",
+})
+insert_row = spark.createDataFrame([insert_values], schema=demo_current.schema)
 merge_source = updated_row.unionByName(insert_row)
 DeltaTable.forPath(spark, DELTA_DEMO_PATH).alias("target").merge(
     merge_source.alias("source"), "target.inspection_id = source.inspection_id"
@@ -403,10 +420,14 @@ try:
     )
     print("Constraint added: inspection_id > 0")
     evolved_schema = spark.read.format("delta").load(DELTA_DEMO_PATH).schema
-    invalid_demo = spark.createDataFrame(
-        [(-1, None, "INVALID", "DEMO", "DEMO", None)],
-        schema=evolved_schema,
-    )
+    invalid_values = {field.name: None for field in evolved_schema.fields}
+    invalid_values.update({
+        "inspection_id": -1,
+        "result": "INVALID",
+        "facility_type": "DEMO",
+        "risk": "DEMO",
+    })
+    invalid_demo = spark.createDataFrame([invalid_values], schema=evolved_schema)
     try:
         invalid_demo.write.format("delta").mode("append").save(DELTA_DEMO_PATH)
         print("WARNING: invalid demo append was not rejected by the constraint")
