@@ -1,4 +1,6 @@
 data/
+reports/
+screenshots/
 *.csv
 *.parquet
 *.zip
